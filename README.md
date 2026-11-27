@@ -5,6 +5,10 @@
 本服务用内置的 **8 个哈希桶** 和 **3 个上联口** 演练这一过程，并在改表时求
 “桶数达标且例外连接最少”的确定性最优分配。
 
+此外提供 **上联口排队发包演练**：报文按连接的固化出口入队，各口缓冲上限与
+固定速率在启动时配置；值班员可逐次推进某个口，查看发完了哪些报文、腾出多少
+缓冲，并观察缓冲装满丢包、分次发送、结束连接丢未发/留半发、同号重接等语义。
+
 - 交互式文档：<http://localhost:8000/docs>（Swagger UI，示例已预填，可直接 Try it out）
 - ReDoc：<http://localhost:8000/redoc>
 - 端口编号约定：上联口为整数 `0 / 1 / 2`（也接受 `"p0"`、`"port-1"`、`"uplink-2"` 形式）；
@@ -49,6 +53,9 @@ bash scripts/demo_flow.sh
 
 # 仅用标准库的并发接入/喧嚣改表演练（服务需已启动）
 python3 scripts/chaos_demo.py
+
+# 排队发包走查：入队/缓冲丢包/分次发送/结束连接/同号重接
+bash scripts/demo_packets.sh
 ```
 
 ---
@@ -119,6 +126,49 @@ curl -X POST "http://localhost:8000/rebalance?strict=true" \
   可能“快照算出来能过上限、生效时却超限”，此时照样保留原表
   （有确定性测试与 `plan_delay_ms` 演示）。
 
+### 排队发包：入队、缓冲、分次发送
+
+值班员用这组接口逐步查看上联口“发完了哪些报文、腾出多少缓冲”。
+
+**启动配置（每个上联口独立）**，经 `compose.yaml` 环境变量或
+`create_app(buffer_capacities=..., rates_bytes_per_ms=...)` 设置：
+
+| 环境变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `ECMP_BUFFER_CAPACITIES` | 各口缓冲上限（字节，逗号分隔 3 项） | `4096,4096,4096` |
+| `ECMP_EGRESS_RATES_BPS` | 各口固定发送速率（**字节/秒**，逗号分隔 3 项） | `10000,10000,10000`（=10 字节/毫秒） |
+
+语义规则：
+
+1. **入队** `POST /packets`，填活动连接号和报文字节数；报文按该连接的
+   **固化出口** 进入对应口的 FIFO 队列，成功返回全局单调递增的报文编号
+   （`status="queued"`）。连接不存在返回 404，字节数非正整数返回 422。
+2. **整包占缓冲**：待发和发了一半的报文都按整包大小占用口缓冲；只有整包
+   发完或被丢弃时才一次性释放。剩余空间装不下整包时返回
+   `status="dropped", reason="buffer_full"`，丢包不分配编号、不占缓冲。
+3. **推进发送** `POST /ports/advance`，选一个口推进若干毫秒：
+   发送额度 = 口固定速率（字节/毫秒）× 毫秒数，严格按入队顺序从队头发；
+   队头报文可只发一部分，响应返回本次发完的报文编号
+   `sent_packet_ids` 与当前可用缓冲字节数 `buffer.available_buffer_bytes`。
+4. **未发完下次接着发**：半发包保留在队头并记录 `sent_bytes`；
+   队列排空后本次剩余额度直接作废（`budget_discarded=true`），不结转。
+5. **结束连接** `DELETE /connections/{id}`：丢弃本次接入 **尚未发送**
+   （`sent_bytes=0`）的报文并释放其缓冲；已发出部分字节的报文保留在原口，
+   由后续推进沿原口发完。
+6. **同号重接归新连接**：每次接入分配递增的接入代号 `generation`；
+   重接后新报文带新代号，与旧连接可能残留的半发包互不影响，
+   结束时只处置当前代号的报文。
+7. **重置** `POST /reset`：清空所有口的队列、缓冲占用、发送/丢包历史，
+   报文编号归 1。
+
+### 发包并发模型（“推进一个口时其他口仍可入队和推进”）
+
+- 每个上联口一把独立的锁，推进只拿本口锁，因此口与口之间互不阻塞；
+- 入队与结束连接需要先拿连接表全局锁、再拿对应口锁（锁顺序固定
+  “全局 → 口”，无反向获取，故无死锁），并发请求的结果必然等价于某个
+  全局先后顺序（线性化）；
+- 报文编号由独立的编号锁分配，跨口入队不会在编号上互相阻塞。
+
 ---
 
 ## 3. HTTP 接口一览
@@ -133,8 +183,13 @@ curl -X POST "http://localhost:8000/rebalance?strict=true" \
 | `GET /connections/list` | 同上，信封形式 `{total, connections}` |
 | `GET /connections/{id}` | 连接详情：固化出口、当前桶表端口、是否例外 |
 | `GET /connections/{id}/egress`、`GET /egress/{id}` | 只查出口 |
-| `DELETE /connections/{id}` | 结束连接（未知 id 返回 404） |
+| `DELETE /connections/{id}` | 结束连接：丢弃未发送报文，半发包沿原口发完（未知 id 返回 404） |
 | `POST /connections/{id}/end`、`POST /end/{id}` | 结束连接的 POST 别名 |
+| `POST /packets`、`POST /enqueue` | 报文入队：body `{"connection_id":"C1","bytes":200}`，成功返回编号；装不下返回 `status=dropped` |
+| `POST /connections/{id}/packets` | 向指定连接固化出口入队（连接号在路径上） |
+| `GET /packets/{packet_id}` | 按编号查报文（在队 `queue` / 已发 `sent` / 丢弃 `dropped`） |
+| `GET /ports`、`GET /ports/{port}` | 各口缓冲上限/占用、队列、发送与丢包进度 |
+| `POST /ports/advance`、`POST /ports/{port}/advance` | 推进某口若干毫秒，返回发完的编号与可用缓冲 |
 | `GET /table` | 在用桶表与各口桶数、当前例外数 |
 | `POST /rebalance` | 求最少例外分配并按上限决定启用/保留 |
 | `POST /rehash`、`POST /change-table`、`POST /table/rebalance` | 改表别名 |
@@ -165,8 +220,17 @@ curl -X POST localhost:8000/rebalance -H 'Content-Type: application/json' \
 - `tests/test_concurrency.py`：启动 **真实 uvicorn 子进程**，用多线程 +
   栅栏压测：256 条并发不同连接接入、32 并发同号竞争、并发结束同一连接、
   接入/结束喧嚣下连续 25 次改表的不变量、选表窗口翻转判定。
+- `tests/test_traffic_engine.py`：排队发包引擎单测——入队编号、整包缓冲、
+  装满丢包、FIFO 分次发送、额度作废、结束丢弃/半发保留、同号重接代号、
+  启动配置解析、口锁独立性白盒证明、同口缓冲不超支。
+- `tests/test_traffic_api.py`：发包接口的 TestClient 端到端语义与错误码。
+- `tests/test_traffic_concurrency.py`：真实 uvicorn 上的三口并发喧嚣
+  （入队+推进+结束/重接），线性化核对、口间不阻塞计时、缓冲记账。
 
 > 说明：并发栅栏的参与方数必须整除任务数（本仓库踩过 `Barrier(32)` 配 240
 > 个任务导致最后 16 个任务永久等待的测试自身缺陷，已修正为 256）。
+
+发包演练的 curl 走查见 `scripts/demo_packets.sh`（在 `/docs` 里同样的参数
+可直接 Try it out）。
 
 状态仅保存在进程内存中（演练服务），重启或 `POST /reset` 即还原；未接数据库。

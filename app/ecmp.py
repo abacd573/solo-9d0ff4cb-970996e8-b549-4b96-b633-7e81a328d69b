@@ -29,6 +29,12 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from .traffic import (
+    InvalidPacketSize,
+    TrafficManager,
+    load_port_config,
+)
+
 BUCKET_COUNT = 8
 PORT_COUNT = 3
 
@@ -80,6 +86,9 @@ class Connection:
     connection_id: str
     bucket: int
     egress_port: int
+    # 接入代号：每次接入（含同号重接）递增。排队报文按 (连接号, 代号)
+    # 归属连接，结束时只丢弃当前代号尚未发送的报文。
+    generation: int = 0
 
     def to_dict(self, table: Optional[Sequence[int]] = None) -> dict:
         data = {
@@ -90,6 +99,7 @@ class Connection:
             "egress_port": self.egress_port,
             "egress": self.egress_port,
             "port": self.egress_port,
+            "generation": self.generation,
         }
         if table is not None:
             current_port = int(table[self.bucket])
@@ -286,15 +296,76 @@ def solve_table(
 # 交换机状态（线程安全）
 # --------------------------------------------------------------------------- #
 class SwitchState:
-    def __init__(self, initial_table: Iterable[int] = DEFAULT_TABLE) -> None:
+    def __init__(
+        self,
+        initial_table: Iterable[int] = DEFAULT_TABLE,
+        buffer_capacities: Optional[list[int]] = None,
+        rates_bytes_per_ms: Optional[list[float]] = None,
+    ) -> None:
         table = tuple(int(p) for p in initial_table)
         if len(table) != BUCKET_COUNT:
             raise ValueError(f"initial table must have {BUCKET_COUNT} entries")
         if any(not 0 <= p < PORT_COUNT for p in table):
             raise ValueError("initial table contains invalid port id")
+        capacities, rates = load_port_config(
+            PORT_COUNT, buffer_capacities, rates_bytes_per_ms
+        )
         self._lock = threading.RLock()
         self._table: tuple[int, ...] = table
         self._connections: dict[str, Connection] = {}
+        # 连接号 -> 已分配过的接入代号总数；同号重接拿到更大的代号。
+        self._generation_counter: dict[str, int] = {}
+        self._traffic = TrafficManager(capacities, rates)
+
+    # ----- 流量子系统 -----
+    @property
+    def traffic(self) -> TrafficManager:
+        return self._traffic
+
+    def port_snapshot(self) -> list[dict]:
+        with self._lock:
+            return self._traffic.snapshot()
+
+    def enqueue_packet(
+        self, connection_id: str, size: object
+    ) -> dict:
+        """报文按该连接的固化出口入对应口队列，装不下返回丢包结果。"""
+        cid = str(connection_id)
+        if isinstance(size, bool):
+            raise InvalidPacketSize(
+                f"packet size must be a positive integer, got {size!r}"
+            )
+        try:
+            size_int = int(size)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise InvalidPacketSize(
+                f"packet size must be a positive integer, got {size!r}"
+            ) from exc
+        with self._lock:
+            conn = self._connections.get(cid)
+            if conn is None:
+                raise UnknownConnection(
+                    f"connection {connection_id!r} not found"
+                )
+            return self._traffic.enqueue(
+                connection_id=cid,
+                generation=conn.generation,
+                port=conn.egress_port,
+                size=size_int,
+            )
+
+    def advance_port(self, port: object, duration_ms: object) -> dict:
+        """推进某口若干毫秒；只拿该口锁，不阻塞其他口的入队/推进。"""
+        port_id = normalize_port(port)
+        try:
+            duration = float(duration_ms)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise InvalidTarget(
+                f"duration_ms must be a number, got {duration_ms!r}"
+            ) from exc
+        if duration < 0:
+            raise InvalidTarget("duration_ms must be non-negative")
+        return self._traffic.advance(port_id, duration)
 
     # ----- 基础读取 -----
     @property
@@ -342,6 +413,7 @@ class SwitchState:
         with self._lock:
             table = self._table
             conns = list(self._connections.values())
+            ports = self._traffic.snapshot()
             return {
                 "table": list(table),
                 "connections": [c.to_dict(table) for c in conns],
@@ -351,6 +423,8 @@ class SwitchState:
                 ),
                 "port_counts": table_counts(table),
                 "exception_matrix": self.exception_matrix(),
+                "ports": ports,
+                "ports_buffer": [p["buffer"] for p in ports],
             }
 
     def reset(self, initial_table: Optional[Iterable[int]] = None) -> dict:
@@ -365,6 +439,9 @@ class SwitchState:
             else:
                 self._table = DEFAULT_TABLE
             self._connections.clear()
+            self._generation_counter.clear()
+            # 清空全部口的队列、缓冲占用与发送进度（报文编号归 1）。
+            self._traffic.reset()
             return self.snapshot()
 
     def clear_connections(self) -> int:
@@ -400,10 +477,15 @@ class SwitchState:
                         )
                     return existing, False
                 raise DuplicateConnection(f"connection {cid!r} already exists")
+            # 同号重接：代号在历史值上递增，保证新连接的报文与旧连接
+            # 可能残留的半发包互不混淆。
+            generation = self._generation_counter.get(cid, 0) + 1
+            self._generation_counter[cid] = generation
             conn = Connection(
                 connection_id=cid,
                 bucket=bucket_id,
                 egress_port=int(self._table[bucket_id]),
+                generation=generation,
             )
             self._connections[cid] = conn
             return conn, True
@@ -416,6 +498,13 @@ class SwitchState:
                 raise UnknownConnection(
                     f"connection {connection_id!r} not found"
                 )
+            # 丢弃本次接入尚未发送的报文；已发出部分字节的保留在原口发完。
+            # 连接记录仍在 _generation_counter 中，同号重接时代号继续递增。
+            self._traffic.end_connection(
+                connection_id=cid,
+                generation=conn.generation,
+                port=conn.egress_port,
+            )
             return conn
 
     # ----- 改表 -----

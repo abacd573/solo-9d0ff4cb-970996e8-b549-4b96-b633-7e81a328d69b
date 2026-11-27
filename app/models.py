@@ -174,3 +174,87 @@ class ResetRequest(BaseModel):
         validation_alias=AliasChoices("initial_table", "table"),
         description="可选：重置后使用的初始桶表（8 个 0..2）。",
     )
+
+
+class PacketEnqueue(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+        extra="ignore",
+        json_schema_extra={
+            "example": {"connection_id": "conn-1001", "bytes": 200}
+        },
+    )
+
+    connection_id: str = Field(
+        ...,
+        min_length=1,
+        validation_alias=AliasChoices(
+            "connection_id",
+            "conn_id",
+            "connectionId",
+            "connection",
+            "conn",
+            "id",
+            "cid",
+        ),
+        description="活动连接号；报文按该连接的固化出口入队。",
+    )
+
+    @field_validator("connection_id", mode="before")
+    @classmethod
+    def _coerce_connection_id(cls, value: Any) -> Any:
+        if isinstance(value, int):
+            return str(value)
+        return value
+
+    bytes_: int = Field(
+        ...,
+        gt=0,
+        validation_alias=AliasChoices(
+            "bytes",
+            "size",
+            "byte_count",
+            "packet_bytes",
+            "length",
+            "len",
+        ),
+        serialization_alias="bytes",
+        description="报文字节数（正整数），按整包占用该口缓冲；装不下则丢包。",
+    )
+
+
+class AdvanceRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+        extra="ignore",
+        json_schema_extra={"example": {"port": 0, "duration_ms": 25}},
+    )
+
+    port: Optional[Any] = Field(
+        default=None,
+        validation_alias=AliasChoices("port", "port_id", "uplink", "egress_port"),
+        description=(
+            "要推进的上联口编号 0..2（也接受 p0/port-1/uplink-2 字符串），"
+            "归一化与范围校验由领域层完成；走 /ports/{port}/advance 时可省略。"
+        ),
+    )
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _coerce_port(cls, value: Any) -> Any:
+        # 交给 ecmp.normalize_port 做 p0/port-1/uplink-2 等形式归一化；
+        # 这里只做透传，范围/格式错误统一走领域错误（422）。
+        return value
+
+    duration_ms: float = Field(
+        ...,
+        ge=0,
+        validation_alias=AliasChoices(
+            "duration_ms",
+            "duration",
+            "milliseconds",
+            "ms",
+            "elapsed_ms",
+        ),
+        description="推进的毫秒数；发送额度 = 口固定速率(字节/毫秒) × 毫秒数。",
+    )

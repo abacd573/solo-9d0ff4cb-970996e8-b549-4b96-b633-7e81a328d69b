@@ -19,6 +19,11 @@ services:
       - "8000:8000"
     environment:
       PYTHONUNBUFFERED: "1"
+      # 各上联口启动配置（3 个口，按 0/1/2 顺序）：
+      # ECMP_BUFFER_CAPACITIES：每口缓冲上限（字节），报文按整包占用，装不下即丢包；
+      # ECMP_EGRESS_RATES_BPS：每口固定发送速率（字节/秒），推进额度=速率×推进毫秒/1000。
+      ECMP_BUFFER_CAPACITIES: "4096,4096,4096"
+      ECMP_EGRESS_RATES_BPS: "10000,10000,10000"
     healthcheck:
       test:
         - CMD

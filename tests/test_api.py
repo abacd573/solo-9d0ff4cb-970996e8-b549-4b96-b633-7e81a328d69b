@@ -7,7 +7,6 @@ import itertools
 import pytest
 from fastapi.testclient import TestClient
 
-from app.ecmp import PORT_COUNT
 from app.main import create_app
 
 
